@@ -610,11 +610,11 @@ msgid "Playback::Shaders"
 msgstr "Pemutaran::Shader"
 
 msgctxt "IDD_PPAGETOOLBAR"
-msgid "Player::ToolBar"
+msgid "Player::Toolbar"
 msgstr ""
 
 msgctxt "IDD_PPAGETOOLBARLAYOUT"
-msgid "Player::ToolBar Layout"
+msgid "Player::Toolbar Layout"
 msgstr ""
 
 msgctxt "IDS_PPAGE_TOOLBAR_AVAIL_BUTTONS"
@@ -1497,7 +1497,7 @@ msgid "App Command"
 msgstr "Perintah Apl"
 
 msgctxt "IDS_AG_BUILTIN_TOOLBAR"
-msgid "Built-in ToolBar"
+msgid "Built-in Toolbar"
 msgstr ""
 
 msgctxt "IDS_AG_MEDIAFILES"
@@ -4116,12 +4116,14 @@ msgid "Ready..."
 msgstr "Siap..."
 
 msgctxt "IDS_CMD_PNS"
-msgid ""
-"/pns \"name or values\"\tSpecify Video Frame preset name to use or direct "
-"position and zoom values in format \"px,py,zx,zy\""
+msgid "/pns \"name\"\tSpecify PnS Frame Adjust Preset to use (for example: /pns \"%s\")"
 msgstr ""
-"/pns \"nama atau nilai\"\tTentukan nama preset bingkai video yang akan "
-"digunakan atau posisi langsung dan nilai zoom dalam format \"px,py,zx,zy\""
+
+msgctxt "IDS_CMD_PNS_VALUES"
+msgid ""
+"/pns \"px,py,zx,zy\"\tSpecify direct position and zoom values in the format "
+"\"px,py,zx,zy\""
+msgstr ""
 
 msgctxt "IDS_CMD_ICONASSOC"
 msgid "/iconsassoc\tReassociate format icons"
@@ -4390,8 +4392,8 @@ msgstr ""
 "/standby\t\tMenempatkan sistem operasi dalam mode standby setelah pemutaran"
 
 msgctxt "IDS_CMD_HIBERNATE"
-msgid "/hibernate\t\tHibernate operating system after playback"
-msgstr "/hibernate\t\tMenjeda sistem operasi setelah pemutaran"
+msgid "/hibernate\tHibernate operating system after playback"
+msgstr ""
 
 msgctxt "IDS_CMD_LOGOFF"
 msgid "/logoff\t\tLog off after playback"
@@ -4600,6 +4602,18 @@ msgstr ""
 msgctxt "IDS_CMD_SHADERPRESET"
 msgid "/shaderpreset \"Pr\"\tStart using \"Pr\" shader preset"
 msgstr "/shaderpreset \"Pr\"\tMulai menggunakan prasetel shader \"Pr\""
+
+msgctxt "IDS_TOOLBAR_ALIGNMENT_LEFT"
+msgid "Left"
+msgstr ""
+
+msgctxt "IDS_TOOLBAR_ALIGNMENT_CENTER"
+msgid "Center"
+msgstr ""
+
+msgctxt "IDS_TOOLBAR_ALIGNMENT_RIGHT"
+msgid "Right"
+msgstr ""
 
 msgctxt "IDS_MESSAGEBOX_CANCEL"
 msgid "Cancel"
@@ -4982,6 +4996,10 @@ msgstr ""
 
 msgctxt "IDS_SUBTITLES"
 msgid "Subtitle Track"
+msgstr ""
+
+msgctxt "IDS_FAVORITES_UNSAVED_CHANGES"
+msgid "Do you want to save changes to your favorites?"
 msgstr ""
 
 msgctxt "IDS_AG_EXIT_FULLSCREEN"

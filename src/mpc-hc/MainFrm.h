@@ -105,13 +105,14 @@ public:
 class OpenFileData : public OpenMediaData
 {
 public:
-    OpenFileData() : rtStart(0), bAddToRecent(true) {}
+    OpenFileData() : rtStart(0), bAddToRecent(true), rarEntryIndex(-1) {}
     CAtlList<CString> fns;
     REFERENCE_TIME rtStart;
     ABRepeat abRepeat;
     bool bAddToRecent;
     CString useragent;
     CString referrer;
+    int rarEntryIndex;
 };
 
 class OpenDVDData : public OpenMediaData
@@ -438,8 +439,6 @@ private:
     bool m_fCustomGraph;
     bool m_fShockwaveGraph;
 
-    int m_iGraphID;
-
     CComPtr<ISubClock> m_pSubClock;
 
     bool m_fFrameSteppingActive;
@@ -449,7 +448,7 @@ private:
 
     bool m_fEndOfStream;
     ULONGLONG m_dwLastPause;
-    ULONGLONG m_dwReloadPos;
+    REFERENCE_TIME m_rtReloadPos;
     int m_iReloadAudioIdx;
     int m_iReloadSubIdx;
 
@@ -501,11 +500,11 @@ private:
     CAutoPtr<SkypeMoodMsgHandler> m_pSkypeMoodMsgHandler;
     void SendNowPlayingToSkype();
 
-    MLS m_eMediaLoadState;
+    volatile MLS m_eMediaLoadState;
     OAFilterState m_CachedFilterState;
 
     bool m_bSettingUpMenus;
-    bool m_bOpenMediaActive;
+    volatile bool m_bOpenMediaActive;
     int m_OpenMediaFailedCount;
 
     bool m_bTBDropdownActive;
@@ -643,7 +642,7 @@ protected:
     void LoadKeyFrames();
     std::vector<REFERENCE_TIME> m_kfs;
 
-    bool m_fOpeningAborted;
+    volatile bool m_fOpeningAborted;
     bool m_bWasSnapped;
 
 protected:
@@ -826,6 +825,7 @@ public:
 protected:  // control bar embedded members
     friend class CMainFrameControls;
     friend class CPPageToolBarLayout;
+    friend class CPPageToolBar;
     CMainFrameControls m_controls;
     friend class CPlayerBar; // it notifies m_controls of panel re-dock
 
@@ -1226,7 +1226,8 @@ public:
     void ReleasePreviewGraph();
     HRESULT PreviewWindowHide();
     HRESULT PreviewWindowShow(REFERENCE_TIME rtCur2);
-    HRESULT HandleMultipleEntryRar(CStringW fn);
+    HRESULT HandleMultipleEntryRar(CStringW fn, int* pEntryIndex = nullptr);
+    bool TrySkipWithinRar(bool forward);
     bool CanPreviewUse();
 
     CFullscreenWnd* m_pDedicatedFSVideoWnd;
@@ -1365,6 +1366,7 @@ public:
     enum UpdateControlTarget {
         UPDATE_VOLUME_STEP,
         UPDATE_LOGO,
+        UPDATE_MEDIA_ART,
         UPDATE_SKYPE,
         UPDATE_SEEKBAR_CHAPTERS,
         UPDATE_WINDOW_TITLE,

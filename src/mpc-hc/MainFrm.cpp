@@ -114,6 +114,8 @@
 #include "stb/stb_image.h"
 #include "stb/stb_image_resize2.h"
 
+#include  "Logger.h"
+
 #include <dwmapi.h>
 #undef SubclassWindow
 
@@ -639,7 +641,7 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
     ON_WM_MOUSEHWHEEL()
 END_MESSAGE_MAP()
 
-#ifdef _DEBUG
+//#ifdef _DEBUG
 const TCHAR* GetEventString(LONG evCode)
 {
 #define UNPACK_VALUE(VALUE) case VALUE: return _T(#VALUE);
@@ -752,9 +754,11 @@ const TCHAR* GetEventString(LONG evCode)
             UNPACK_VALUE(EC_BG_ERROR);
     };
 #undef UNPACK_VALUE
-    return _T("UNKNOWN");
+    CString ret;
+    ret.Format(_T("UNKNOWN 0x%08x"), evCode);
+    return ret;
 }
-#endif
+//#endif
 
 void CMainFrame::EventCallback(MpcEvent ev)
 {
@@ -814,14 +818,13 @@ CMainFrame::CMainFrame()
     , m_nLastSkipDirection(0)
     , m_fCustomGraph(false)
     , m_fShockwaveGraph(false)
-    , m_iGraphID(0)
     , m_fFrameSteppingActive(false)
     , m_nStepForwardCount(0)
     , m_rtStepForwardStart(0)
     , m_nVolumeBeforeFrameStepping(0)
     , m_fEndOfStream(false)
     , m_dwLastPause(0)
-    , m_dwReloadPos(0)
+    , m_rtReloadPos(0)
     , m_iReloadAudioIdx(-1)
     , m_iReloadSubIdx(-1)
     , m_bRememberFilePos(false)
@@ -1120,7 +1123,6 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
     m_Lcd.SetVolume(std::max(1, s.nVolume));
 
     m_pGraphThread = (CGraphThread*)AfxBeginThread(RUNTIME_CLASS(CGraphThread));
-
     if (m_pGraphThread) {
         m_pGraphThread->SetMainFrame(this);
     }
@@ -1220,12 +1222,12 @@ void CMainFrame::OnDestroy()
         VERIFY(m_pDebugShaders->DestroyWindow());
     }
 
-    if (m_pGraphThread) {
+    if (m_pGraphThread && m_pGraphThread->m_hThread) {
         CAMMsgEvent e;
-        m_pGraphThread->PostThreadMessage(CGraphThread::TM_EXIT, (WPARAM)0, (LPARAM)&e);
-        if (!e.Wait(5000)) {
-            TRACE(_T("ERROR: Must call TerminateThread() on CMainFrame::m_pGraphThread->m_hThread\n"));
+        if (!m_pGraphThread->PostThreadMessage(CGraphThread::TM_EXIT, (WPARAM)0, (LPARAM)&e) || !e.Wait(2000)) {
+            PLAYER_LOG(_T("CMainFrame::OnDestroy - Terminating graph thread due to timeout or failure"));
             TerminateThread(m_pGraphThread->m_hThread, DWORD_ERROR);
+            ASSERT(false);
         }
     }
 
@@ -1244,6 +1246,10 @@ void CMainFrame::OnDestroy()
 void CMainFrame::OnClose()
 {
     CAppSettings& s = AfxGetAppSettings();
+
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::OnClose"));
+    }
 
     s.bToggleShader = m_bToggleShader;
     s.bToggleShaderScreenSpace = m_bToggleShaderScreenSpace;
@@ -1278,6 +1284,11 @@ void CMainFrame::OnClose()
     lockGraphAccess.Lock();
     AfxGetMyApp()->SetClosingState();
     lockGraphAccess.Unlock();
+
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::OnClose - closing state has been set"));
+        FLUSH_LOGGER();
+    }
 
     __super::OnClose();
 }
@@ -1931,7 +1942,7 @@ void CMainFrame::OnDisplayChange() // untested, not sure if it's working...
     TRACE(_T("*** CMainFrame::OnDisplayChange()\n"));
 
     if (GetLoadState() == MLS::LOADED) {
-        if (m_pGraphThread) {
+        if (m_bOpenedThroughThread && m_pGraphThread && m_pGraphThread->m_hThread) {
             CAMMsgEvent e;
             m_pGraphThread->PostThreadMessage(CGraphThread::TM_DISPLAY_CHANGE, (WPARAM)0, (LPARAM)&e);
             e.WaitMsg();
@@ -1981,12 +1992,14 @@ LRESULT CMainFrame::OnDpiChanged(WPARAM wParam, LPARAM lParam)
 {
     m_dpi.Override(LOWORD(wParam), HIWORD(wParam));
     m_eventc.FireEvent(MpcEvent::DPI_CHANGED);
-    CMPCThemeUtil::GetMetrics(true); //force reset metrics used by util class
-    CMPCThemeMenu::clearDimensions();
-    ReloadMenus();
+
     if (!restoringWindowRect) { //do not adjust for DPI if restoring saved window position
         MoveWindow(reinterpret_cast<RECT*>(lParam));
     }
+    CMPCThemeUtil::GetMetrics(true); //force reset metrics used by util class
+    CMPCThemeMenu::clearDimensions();
+    ReloadMenus();
+
     RecalcLayout();
     m_wndPreView.ScaleFont();
     return 0;
@@ -2952,38 +2965,47 @@ void CMainFrame::GraphEventComplete()
 LRESULT CMainFrame::OnGraphNotify(WPARAM wParam, LPARAM lParam)
 {
     if (wParam != 0) {
-        return E_INVALIDARG;
+        ASSERT(false);
+        return S_OK;
     }
-
     if (AfxGetMyApp()->m_fClosingState) {
         return S_OK;
     }
-    if (lParam != m_iGraphID) {
-        ASSERT(false);
-        return E_INVALIDARG;
+    if (!m_pME || lParam != (LPARAM)m_pME.p) {
+        return S_OK;
+    }
+    if (m_fOpeningAborted || m_eMediaLoadState != MLS::LOADED && m_eMediaLoadState != MLS::LOADING) {
+        return S_OK;
     }
 
     lockGraphAccess.Lock();
 
-    if (AfxGetMyApp()->m_fClosingState) {
+    if (AfxGetMyApp()->m_fClosingState || m_fOpeningAborted || m_eMediaLoadState != MLS::LOADED && m_eMediaLoadState != MLS::LOADING) {
+        lockGraphAccess.Unlock();
         ASSERT(false);
         return S_OK;
     }
-    if (lParam != m_iGraphID) {
+    if (!m_pME || lParam != (LPARAM)m_pME.p) {
         lockGraphAccess.Unlock();
         ASSERT(false);
-        return E_INVALIDARG;
+        return S_OK;
     }
 
     HRESULT hr = S_OK;
     LONG evCode = 0;
     LONG_PTR evParam1, evParam2;
-    while (!AfxGetMyApp()->m_fClosingState && m_pME && !m_fOpeningAborted && (GetLoadState() == MLS::LOADED || GetLoadState() == MLS::LOADING) && SUCCEEDED(m_pME->GetEvent(&evCode, &evParam1, &evParam2, 0))) {
+    // there should be WM_GRAPHNOTIFY message for each event, so no need for a loop here
+    if (SUCCEEDED(m_pME->GetEvent(&evCode, &evParam1, &evParam2, 0))) {
 #ifdef _DEBUG
         if (evCode != EC_DVD_CURRENT_HMSF_TIME) {
-            TRACE(_T("--> CMainFrame::OnGraphNotify on thread: %lu; id: %ld; event: 0x%08x (%ws)\n"), GetCurrentThreadId(), lParam, evCode, GetEventString(evCode));
+            TRACE(_T("--> CMainFrame::OnGraphNotify (thread %lu)(graph %u)(loadstate %d) event: %ws\n"), GetCurrentThreadId(), (unsigned int)(lParam & 0xffff), m_eMediaLoadState, GetEventString(evCode));
+        }
+#else
+        if (evCode != EC_DVD_CURRENT_HMSF_TIME && USE_LOGGER(AfxGetAppSettings())) {
+            PLAYER_LOG(_T("CMainFrame::OnGraphNotify (thread %lu)(graph %u)(loadstate %d) event: %ws"), GetCurrentThreadId(), (unsigned int)(lParam & 0xffff), m_eMediaLoadState, GetEventString(evCode));
         }
 #endif
+
         CString str;
         if (m_fCustomGraph) {
             if (EC_BG_ERROR == evCode) {
@@ -3398,7 +3420,7 @@ LRESULT CMainFrame::OnResetDevice(WPARAM wParam, LPARAM lParam)
         }
     }
 
-    if (m_bOpenedThroughThread) {
+    if (m_bOpenedThroughThread && m_pGraphThread && m_pGraphThread->m_hThread) {
         CAMMsgEvent e;
         m_pGraphThread->PostThreadMessage(CGraphThread::TM_RESET, (WPARAM)0, (LPARAM)&e);
         e.WaitMsg();
@@ -4040,13 +4062,19 @@ void CMainFrame::OnUpdatePlayerStatus(CCmdUI* pCmdUI)
 
 LRESULT CMainFrame::OnFilePostOpenmedia(WPARAM wParam, LPARAM lParam)
 {
-    if (!m_pGB) {
+    auto& s = AfxGetAppSettings();
+        
+    if (m_pGB && GetLoadState() == MLS::LOADING) {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OnFilePostOpenmedia (thread %lu)"), GetCurrentThreadId());
+        }
+    } else {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OnFilePostOpenmedia (thread %lu) - unexpected state"), GetCurrentThreadId());
+        }
         ASSERT(FALSE);
         return 1;
     }
-    ASSERT(GetLoadState() == MLS::LOADING);
-
-    auto& s = AfxGetAppSettings();
 
     // from this on
     m_bOpenMediaActive = false;
@@ -4133,7 +4161,7 @@ LRESULT CMainFrame::OnFilePostOpenmedia(WPARAM wParam, LPARAM lParam)
 
     // Load cover-art
     if (m_fAudioOnly || HasDedicatedFSVideoWindow()) {
-        UpdateControlState(CMainFrame::UPDATE_LOGO);
+        UpdateControlState(CMainFrame::UPDATE_MEDIA_ART);
     }
 
     if (s.bOpenRecPanelWhenOpeningDevice) {
@@ -4262,6 +4290,10 @@ LRESULT CMainFrame::OnOpenMediaFailed(WPARAM wParam, LPARAM lParam)
     ASSERT(GetCurrentThreadId() == AfxGetApp()->m_nThreadID);
     const auto& s = AfxGetAppSettings();
 
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::OnOpenMediaFailed (thread %lu)"), GetCurrentThreadId());
+    }
+
     m_lastOMD.Free();
     m_lastOMD.Attach((OpenMediaData*)lParam);
     if (!m_lastOMD->title) {
@@ -4275,7 +4307,7 @@ LRESULT CMainFrame::OnOpenMediaFailed(WPARAM wParam, LPARAM lParam)
     m_bOpenMediaActive = false;
     m_OpenMediaFailedCount++;
 
-    m_dwReloadPos = 0;
+    m_rtReloadPos = 0;
     reloadABRepeat = ABRepeat();
     m_iReloadAudioIdx = -1;
     m_iReloadSubIdx = -1;
@@ -4388,7 +4420,7 @@ void CMainFrame::OnFilePostClosemedia(bool bNextIsQueued/* = false*/)
     m_HWAccelType = L"";
 
     if (!bNextIsQueued) {
-        UpdateControlState(CMainFrame::UPDATE_LOGO);
+        UpdateControlState(CMainFrame::UPDATE_MEDIA_ART);
         RecalcLayout();
     }
 
@@ -5284,13 +5316,17 @@ void CMainFrame::OnFileReopen()
         return;
     }
 
+    auto& s = AfxGetAppSettings();
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::OnFileReopen"));
+    }
+
     // save playback position
     if (GetLoadState() == MLS::LOADED) {
-        if (m_bRememberFilePos && !m_fEndOfStream && m_dwReloadPos == 0 && m_pMS) {
-            auto& s = AfxGetAppSettings();
+        if (m_bRememberFilePos && !m_fEndOfStream && m_rtReloadPos == 0 && m_pMS) {
             REFERENCE_TIME rtNow = 0;
             m_pMS->GetCurrentPosition(&rtNow);
-            m_dwReloadPos = rtNow;
+            m_rtReloadPos = rtNow;
             s.MRU.UpdateCurrentFilePosition(rtNow, true);
         }
         reloadABRepeat = abRepeat;
@@ -6674,6 +6710,7 @@ void CMainFrame::OnFileSubtitlesLoad()
     // Set the current file directory as default folder
     CString curfile = m_wndPlaylistBar.GetCurFileName();
     if (!PathUtils::IsURL(curfile)) {
+        ExtendMaxPathLengthIfNeeded(curfile, true);
         CPathW defaultDir(curfile);
         defaultDir.RemoveFileSpec();
         if (!defaultDir.m_strPath.IsEmpty() && defaultDir.IsDirectory()) {
@@ -6936,6 +6973,10 @@ void CMainFrame::OnFileOpenLocation() {
 
 void CMainFrame::OnFileCloseMedia()
 {
+    if (USE_LOGGER(AfxGetAppSettings())) {
+        PLAYER_LOG(_T("CMainFrame::OnFileCloseMedia"));
+    }
+
     CloseMedia();
 }
 
@@ -8845,7 +8886,7 @@ void CMainFrame::OnPlayPlay()
                     // after long pause or hibernation, reload video file to avoid playback issues on some systems (with buggy drivers)
                     // in case of hibernate, m_dwLastPause equals 1
                     if (m_dwLastPause == 1 || s.iReloadAfterLongPause > 0 && (GetTickCount64() - m_dwLastPause >= s.iReloadAfterLongPause * 60 * 1000)) {
-                        m_dwReloadPos = m_wndSeekBar.GetPos();
+                        m_rtReloadPos = m_wndSeekBar.GetPos();
                         reloadABRepeat = abRepeat;
                         m_iReloadAudioIdx = GetCurrentAudioTrackIdx();
                         m_iReloadSubIdx = GetCurrentSubtitleTrackIdx();
@@ -9129,18 +9170,10 @@ void CMainFrame::OnUpdatePlayPauseStop(CCmdUI* pCmdUI)
             pCmdUI->m_nID == ID_PLAY_PLAYPAUSE && (fs == State_Paused || fs == State_Running);
 
         if (pCmdUI->m_nID == ID_PLAY_PLAY) {
-            CToolBarCtrl& toolbarCtrl = m_wndToolBar.GetToolBarCtrl();
-            int playbuttonstate = toolbarCtrl.GetState(ID_PLAY_PLAY);
             if (fs == State_Running) {
-                if (!(playbuttonstate & TBSTATE_HIDDEN)) {
-                    toolbarCtrl.SetState(ID_PLAY_PLAY, TBSTATE_HIDDEN);
-                    toolbarCtrl.SetState(ID_PLAY_PAUSE, TBSTATE_ENABLED);
-                }
+                m_wndToolBar.SetPlayPauseActiveButton(ID_PLAY_PAUSE);
             } else {
-                if (playbuttonstate & TBSTATE_HIDDEN) {
-                    toolbarCtrl.SetState(ID_PLAY_PLAY, TBSTATE_ENABLED);
-                    toolbarCtrl.SetState(ID_PLAY_PAUSE, TBSTATE_HIDDEN);
-                }
+                m_wndToolBar.SetPlayPauseActiveButton(ID_PLAY_PLAY);
             }
         }
 
@@ -9168,12 +9201,8 @@ void CMainFrame::OnUpdatePlayPauseStop(CCmdUI* pCmdUI)
         fEnable = (pCmdUI->m_nID == ID_PLAY_PLAY || pCmdUI->m_nID == ID_PLAY_PLAYPAUSE) && !IsPlaylistEmpty();
 
         if (pCmdUI->m_nID == ID_PLAY_PLAY) {
-            CToolBarCtrl& toolbarCtrl = m_wndToolBar.GetToolBarCtrl();
-            int playbuttonstate = toolbarCtrl.GetState(ID_PLAY_PLAY);
-            if (playbuttonstate & TBSTATE_HIDDEN) {
-                toolbarCtrl.SetState(ID_PLAY_PLAY, TBSTATE_ENABLED);
-                toolbarCtrl.SetState(ID_PLAY_PAUSE, TBSTATE_HIDDEN);
-            }
+            // Ensure play button is visible when no media is loaded
+            m_wndToolBar.SetPlayPauseActiveButton(ID_PLAY_PLAY);
         }
     }
 
@@ -9183,7 +9212,7 @@ void CMainFrame::OnUpdatePlayPauseStop(CCmdUI* pCmdUI)
 
 void CMainFrame::OnPlayFramestep(UINT nID)
 {
-    if (!m_pFS && !m_pMS) {
+    if (!m_pFS && !m_pMS || m_fAudioOnly || GetLoadState() != MLS::LOADED || GetPlaybackMode() != PM_FILE && GetPlaybackMode() != PM_DVD) {
         return;
     }
 
@@ -10763,6 +10792,11 @@ void CMainFrame::OnNavigateSkipFile(UINT nID)
                 SendMessage(WM_COMMAND, ID_PLAY_STOP); // do not remove this, unless you want a circular call with OnPlayPlay()
                 SendMessage(WM_COMMAND, ID_PLAY_PLAY);
             } else {
+                bool forward = (nID == ID_NAVIGATE_SKIPFORWARDFILE);
+                if (TrySkipWithinRar(forward)) {
+                    return;
+                }
+
                 if (nID == ID_NAVIGATE_SKIPBACKFILE) {
                     if (!SearchInDir(false, s.bLoopFolderOnPlayNextFile)) {
                         m_OSD.DisplayMessage(OSD_TOPLEFT, ResStr(IDS_FIRST_IN_FOLDER));
@@ -11070,6 +11104,15 @@ void CMainFrame::AddFavorite(bool fDisplayMessage, bool fShowDialog)
     WORD osdMsg = 0;
     const TCHAR sep = _T(';');
 
+    // Lambda to conditionally add favorite: to visual list if dialog is open, or persist immediately
+    auto addFavorite = [this, &s](favtype favType, const CString& str) {
+        if (::IsWindow(m_wndFavoriteOrganizeDialog.m_hWnd) && m_wndFavoriteOrganizeDialog.IsWindowVisible()) {
+            m_wndFavoriteOrganizeDialog.AddItemToVisualList(favType, str);
+        } else {
+            s.AddFav(favType, str);
+        }
+    };
+
     if (GetPlaybackMode() == PM_FILE) {
         bool is_BD = false;
         CString fn = m_wndPlaylistBar.GetCurFileNameTitle();
@@ -11138,7 +11181,7 @@ void CMainFrame::AddFavorite(bool fDisplayMessage, bool fShowDialog)
         }
 
         CString str = ImplodeEsc(args, sep);
-        s.AddFav(FAV_FILE, str);
+        addFavorite(FAV_FILE, str);
         osdMsg = IDS_FILE_FAV_ADDED;
     } else if (GetPlaybackMode() == PM_DVD) {
         WCHAR path[MAX_PATH];
@@ -11189,7 +11232,7 @@ void CMainFrame::AddFavorite(bool fDisplayMessage, bool fShowDialog)
             args.AddTail(fn);
 
             CString str = ImplodeEsc(args, sep);
-            s.AddFav(FAV_DVD, str);
+            addFavorite(FAV_DVD, str);
             osdMsg = IDS_DVD_FAV_ADDED;
         }
     } // TODO: PM_ANALOG_CAPTURE and PM_DIGITAL_CAPTURE
@@ -11198,9 +11241,6 @@ void CMainFrame::AddFavorite(bool fDisplayMessage, bool fShowDialog)
         CString osdMsgStr(StrRes(osdMsg));
         SendStatusMessage(osdMsgStr, 3000);
         m_OSD.DisplayMessage(OSD_TOPLEFT, osdMsgStr, 3000);
-    }
-    if (::IsWindow(m_wndFavoriteOrganizeDialog.m_hWnd)) {
-        m_wndFavoriteOrganizeDialog.LoadList();
     }
 }
 
@@ -11221,7 +11261,7 @@ void CMainFrame::OnFavoritesQuickAddFavorite()
 
 void CMainFrame::OnFavoritesOrganize()
 {
-    m_wndFavoriteOrganizeDialog.ShowWindow(SW_SHOW);
+    m_wndFavoriteOrganizeDialog.ShowAndLoad();
 }
 
 void CMainFrame::OnUpdateFavoritesOrganize(CCmdUI* pCmdUI)
@@ -11282,7 +11322,7 @@ void CMainFrame::PlayFavoriteFile(const CString& fav)
 
     m_wndPlaylistBar.SetCurLabel(ff.Name);
 
-    if (GetPlaybackMode() == PM_FILE && args.GetHead() == m_lastOMD->title) {
+    if (GetPlaybackMode() == PM_FILE && m_lastOMD && args.GetHead() == m_lastOMD->title) {
         m_pMS->SetPositions(&rtStart, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
         OnPlayPlay();
     } else {
@@ -12547,6 +12587,7 @@ void CMainFrame::MoveVideoWindow(bool fShowStats/* = false*/, bool bSetStoppedVi
 
         if (m_pCAP) {
             m_pCAP->SetPosition(windowRect, videoRect);
+            UpdateSubtitleColorInfo();
             UpdateSubtitleRenderingParameters();
         } else  {
             if (m_pBV) {
@@ -13309,9 +13350,16 @@ void CMainFrame::OpenCreateGraphObject(OpenMediaData* pOMD)
 
     m_fCustomGraph = false;
     m_fShockwaveGraph = false;
-    m_iGraphID++;
 
     const CAppSettings& s = AfxGetAppSettings();
+
+    if (USE_LOGGER(AfxGetAppSettings())) {
+        if (m_pGB) {
+            PLAYER_LOG(_T("CMainFrame::OpenCreateGraphObject (thread %lu) - unxpected value for m_pGB"), GetCurrentThreadId());
+        } else {
+            PLAYER_LOG(_T("CMainFrame::OpenCreateGraphObject (thread %lu)"), GetCurrentThreadId());
+        }
+    }
 
     m_pGB_preview = nullptr;
     m_bUseSeekPreview = s.fUseSeekbarHover && s.fSeekPreview && m_wndPreView && ::IsWindow(m_wndPreView.m_hWnd) && !(s.nCLSwitches & CLSW_THUMBNAILS);
@@ -13425,7 +13473,7 @@ void CMainFrame::OpenCreateGraphObject(OpenMediaData* pOMD)
         throw (UINT)IDS_GRAPH_INTERFACES_ERROR;
     }
 
-    if (FAILED(m_pME->SetNotifyWindow((OAHWND)m_hWnd, WM_GRAPHNOTIFY, (LPARAM)m_iGraphID))) {
+    if (FAILED(m_pME->SetNotifyWindow((OAHWND)m_hWnd, WM_GRAPHNOTIFY, (LPARAM)m_pME.p))) {
         throw (UINT)IDS_GRAPH_TARGET_WND_ERROR;
     }
 
@@ -13601,23 +13649,82 @@ HRESULT CMainFrame::PreviewWindowShow(REFERENCE_TIME rtCur2) {
     return hr;
 }
 
-HRESULT CMainFrame::HandleMultipleEntryRar(CStringW fn) {
+HRESULT CMainFrame::HandleMultipleEntryRar(CStringW fn, int* pEntryIndex) {
     CRFSList <CRFSFile> file_list(true); //true = clears itself on destruction
     int num_files, num_ok_files;
 
     CRARFileSource::ScanArchive(fn.GetBuffer(), &file_list, &num_files, &num_ok_files);
     if (num_ok_files > 1) {
-        RarEntrySelectorDialog entrySelector(&file_list, GetModalParent());
-        if (IDOK == entrySelector.DoModal()) {
-            CStringW entryName = entrySelector.GetCurrentEntry();
-            if (entryName.GetLength() > 0) {
-                CComPtr<CFGManager> fgm = static_cast<CFGManager*>(m_pGB.p);
-                return fgm->RenderRFSFileEntry(fn, nullptr, entryName);
+        CStringW entryName;
+
+        if (pEntryIndex && *pEntryIndex >= 0) {
+            // Use the provided index
+            CRFSFile* file = file_list.First();
+            for (int i = 0; i < *pEntryIndex && file; i++) {
+                file = file_list.Next(file);
             }
+            if (file) {
+                entryName = file->filename;
+            }
+        } else {
+            // Show dialog to select entry
+            RarEntrySelectorDialog entrySelector(&file_list, GetModalParent());
+            if (IDOK == entrySelector.DoModal()) {
+                entryName = entrySelector.GetCurrentEntry();
+                if (pEntryIndex) {
+                    *pEntryIndex = entrySelector.GetCurrentIndex();
+                }
+            }
+        }
+
+        if (entryName.GetLength() > 0) {
+            CComPtr<CFGManager> fgm = static_cast<CFGManager*>(m_pGB.p);
+            return fgm->RenderRFSFileEntry(fn, nullptr, entryName);
         }
         return RFS_E_ABORT; //we found multiple entries but no entry selected.
     }
     return E_NOTIMPL; //not a multi-entry rar
+}
+
+bool CMainFrame::TrySkipWithinRar(bool forward) {
+    auto pFileData = dynamic_cast<OpenFileData*>(m_lastOMD.m_p);
+    if (!pFileData || pFileData->rarEntryIndex < 0) {
+        return false;
+    }
+
+    CString fn = pFileData->fns.GetHead();
+    if (fn.IsEmpty()) {
+        fn = lastOpenFile;
+    }
+
+    // Scan the RAR archive to get the file list
+    CRFSList <CRFSFile> file_list(true);
+    int num_files, num_ok_files;
+    CRARFileSource::ScanArchive(fn.GetBuffer(), &file_list, &num_files, &num_ok_files);
+
+    if (num_ok_files <= 1) {
+        return false;
+    }
+
+    // Calculate next/previous entry index (no wraparound)
+    int newIndex;
+    if (forward) {
+        newIndex = pFileData->rarEntryIndex + 1;
+        if (newIndex >= num_ok_files) {
+            return false; // At the end, skip to next file
+        }
+    } else {
+        newIndex = pFileData->rarEntryIndex - 1;
+        if (newIndex < 0) {
+            return false; // At the beginning, skip to previous file
+        }
+    }
+
+    CAutoPtr<OpenFileData> p(DEBUG_NEW OpenFileData());
+    p->fns.AddHead(fn);
+    p->rarEntryIndex = newIndex;
+    OpenMedia(CAutoPtr<OpenMediaData>(p.Detach()));
+    return true;
 }
 
 // Called from GraphThread
@@ -13661,7 +13768,7 @@ void CMainFrame::OpenFile(OpenFileData* pOFD)
         if (s.SrcFilters[SRC_RFS] && !PathUtils::IsURL(fn)) {
             CString ext = CPath(fn).GetExtension().MakeLower();
             if (ext == L".rar") {
-                rarHR = HandleMultipleEntryRar(fn);
+                rarHR = HandleMultipleEntryRar(fn, &pOFD->rarEntryIndex);
             }
         }
 #endif
@@ -15533,6 +15640,10 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
     ASSERT(GetLoadState() == MLS::LOADING);
     auto& s = AfxGetAppSettings();
 
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::OpenMediaPrivate (thread %lu)"), GetCurrentThreadId());
+    }
+
     m_fValidDVDOpen = false;
     m_iDefRotation = 0;
 
@@ -15567,12 +15678,12 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
     // Debug trace code - Begin
     // Check for bad / buggy auto loading file code
     if (pFileData) {
+        TRACE(_T("--> CMainFrame::OpenMediaPrivate on thread: %lu\n"), GetCurrentThreadId());
         POSITION pos = pFileData->fns.GetHeadPosition();
         UINT index = 0;
         while (pos != nullptr) {
             CString path = pFileData->fns.GetNext(pos);
-            TRACE(_T("--> CMainFrame::OpenMediaPrivate - pFileData->fns[%u]:\n"), index);
-            TRACE(_T("\t%ws\n"), path.GetString()); // %ws - wide character string always
+            TRACE(_T("\tpFileData->fns[%u]: %ws\n"), index, path.GetString()); // %ws - wide character string always
             index++;
         }
     }
@@ -15609,6 +15720,10 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
 
         if (!m_pGB) {
             throw (UINT)IDS_MAINFRM_88;
+        }
+
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMediaPrivate - filter graph has been created"));
         }
 
         m_pGB->FindInterface(IID_PPV_ARGS(&m_pCAP), TRUE);
@@ -15709,11 +15824,11 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
                 abRepeat = pFileData->abRepeat;
             }
 
-            if (m_dwReloadPos > 0) {
-                if (m_dwReloadPos < rtDur) {
-                    rtPos = m_dwReloadPos;
+            if (m_rtReloadPos > 0) {
+                if (m_rtReloadPos < rtDur) {
+                    rtPos = m_rtReloadPos;
                 }
-                m_dwReloadPos = 0;
+                m_rtReloadPos = 0;
             }
             if (reloadABRepeat) {
                 abRepeat = reloadABRepeat;
@@ -15866,7 +15981,11 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
         ASSERT(lp);
         return std::make_pair(wp, lp);
     };
+
     if (err.IsEmpty()) {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMediaPrivate - completed"));
+        }
         auto args = getMessageArgs();
         if (!m_bOpenedThroughThread) {
             ASSERT(GetCurrentThreadId() == AfxGetApp()->m_nThreadID);
@@ -15875,6 +15994,9 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
             PostMessage(WM_POSTOPEN, args.first, args.second);
         }
     } else if (!m_fOpeningAborted) {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMediaPrivate - failure: %s"), err);
+        }
         auto args = getMessageArgs();
         if (!m_bOpenedThroughThread) {
             ASSERT(GetCurrentThreadId() == AfxGetApp()->m_nThreadID);
@@ -15884,6 +16006,9 @@ bool CMainFrame::OpenMediaPrivate(CAutoPtr<OpenMediaData> pOMD)
         }
     } else {
         m_bOpenMediaActive = false;
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMediaPrivate - aborted"));
+        }
     }
 
     return err.IsEmpty();
@@ -15893,7 +16018,14 @@ void CMainFrame::CloseMediaPrivate()
 {
     ASSERT(GetLoadState() == MLS::CLOSING);
 
-    MediaControlStop(true); // needed for StreamBufferSource, because m_iMediaLoadState is always MLS::CLOSED // TODO: fix the opening for such media
+    CAppSettings& s = AfxGetAppSettings();
+
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::CloseMediaPrivate (thread %lu) - start"), GetCurrentThreadId());
+    }
+
+    ULONGLONG tc1 = GetTickCount64();
+
     m_CachedFilterState = -1;
 
     m_fLiveWM = false;
@@ -15921,6 +16053,8 @@ void CMainFrame::CloseMediaPrivate()
     }
 
     m_bIsMPCVRExclusiveMode = false;
+
+    ULONGLONG tc2 = GetTickCount64();
 
     // IMPORTANT: IVMRSurfaceAllocatorNotify/IVMRSurfaceAllocatorNotify9 has to be released before the VMR/VMR9, otherwise it will crash in Release()
     m_OSD.Stop();
@@ -15955,6 +16089,8 @@ void CMainFrame::CloseMediaPrivate()
     m_pAMTuner.Release();
     m_pCGB.Release();
 
+    ULONGLONG tc3 = GetTickCount64();
+
     m_pDVDC.Release();
     m_pDVDI.Release();
     m_pAMOP.Release();
@@ -15982,16 +16118,20 @@ void CMainFrame::CloseMediaPrivate()
         pSS.Release();
     }
 
+    ULONGLONG tc4 = GetTickCount64();
+
     if (m_pGB) {
         m_pGB->RemoveFromROT();
         m_pGB.Release();
     }
 
+    ULONGLONG tc5 = GetTickCount64();
+    ULONGLONG tc6 = tc5;
+
     if (m_pGB_preview) {
-        TRACE(_T("Stopping preview graph\n"));
-        MediaControlStopPreview();
         TRACE(_T("Releasing preview graph\n"));
         ReleasePreviewGraph();
+        tc6 = GetTickCount64();
     }
 
     m_pProv.Release();
@@ -16001,6 +16141,11 @@ void CMainFrame::CloseMediaPrivate()
     m_lastOMD.Free();
 	
 	m_FontInstaller.UninstallFonts();
+
+    if (USE_LOGGER(s)) {
+        ULONGLONG tc7 = GetTickCount64();
+        PLAYER_LOG(_T("CMainFrame::CloseMediaPrivate - complete - %llums %llums %llums %llums %llums %llums"), tc2-tc1, tc3-tc2, tc4-tc3, tc5-tc4, tc6-tc5, tc7-tc6);
+    }
 }
 
 bool CMainFrame::WildcardFileSearch(CString searchstr, std::set<CString, CStringUtils::LogicalLess>& results, bool recurse_dirs)
@@ -17901,13 +18046,14 @@ void CMainFrame::UpdateSubtitleColorInfo()
     }
 
     // store video mediatype, so colorspace information can be extracted when present
-    // FIXME: mediatype extended colorinfo may be absent on initial connection, call this again after first frame has been decoded?
-    CComQIPtr<IBaseFilter> pBF = m_pCAP;
-    CComPtr<IPin> pPin = GetFirstPin(pBF);
-    if (pPin) {
-        AM_MEDIA_TYPE mt;
-        if (SUCCEEDED(pPin->ConnectionMediaType(&mt))) {
-            m_pCAP->SetVideoMediaType(CMediaType(mt));
+    IBaseFilter* pBF = FindFilter(GUID_LAVVideo, m_pGB);
+    if (pBF) {
+        CComPtr<IPin> pPin = GetFirstPin(pBF, PINDIR_OUTPUT);
+        if (pPin) {
+            AM_MEDIA_TYPE mt;
+            if (SUCCEEDED(pPin->ConnectionMediaType(&mt))) {
+                m_pCAP->SetVideoMediaType(CMediaType(mt));
+            }
         }
     }
 
@@ -17971,12 +18117,8 @@ void CMainFrame::SetSubtitle(const SubtitleInput& subInput, bool skip_lcid /* = 
 
         m_pCurrentSubInput = subInput;
 
+        UpdateSubtitleColorInfo();
         UpdateSubtitleRenderingParameters();
-
-        if (firstuse) {
-            // note: can deadlock when calling ConnectionMediaType() with MPCVR when SubPicProvider!=nullptr
-            UpdateSubtitleColorInfo();
-        }
 
         if (!skip_lcid) {
             LCID lcid = 0;
@@ -19071,9 +19213,19 @@ void CMainFrame::OpenMedia(CAutoPtr<OpenMediaData> pOMD)
         }
     }
 
+    const auto& s = AfxGetAppSettings();
+
     if (m_bOpenMediaActive) {
-        TRACE(_T("CMainFrame::OpenMedia -> skipping because there already is an active OpenMedia call\n"));
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMedia (thread %lu) -> skipping because there already is an active OpenMedia call"), GetCurrentThreadId());
+        }
+        TRACE(_T("CMainFrame::OpenMedia (thread %lu) -> skipping because there already is an active OpenMedia call\n"), GetCurrentThreadId());
         return;
+    } else {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMedia (thread %lu)"), GetCurrentThreadId());
+        }
+        TRACE(_T("CMainFrame::OpenMedia (thread %lu)\n"), GetCurrentThreadId());
     }
     m_bOpenMediaActive = true;
 
@@ -19126,11 +19278,18 @@ void CMainFrame::OpenMedia(CAutoPtr<OpenMediaData> pOMD)
     // we hereby proclaim
     SetLoadState(MLS::LOADING);
 
-    const auto& s = AfxGetAppSettings();
-
     // use the graph thread only for some media types
     bool bDirectShow = pFileData && !pFileData->fns.IsEmpty() && s.m_Formats.GetEngine(pFileData->fns.GetHead()) == DirectShow;
-    bool bUseThread = m_pGraphThread && s.fEnableWorkerThreadForOpening && (bDirectShow || !pFileData) && (s.iDefaultCaptureDevice == 1 || !pDeviceData);
+    bool bUseThread = m_pGraphThread && s.fEnableWorkerThreadForOpening && (bDirectShow || !pFileData) && (s.iDefaultCaptureDevice == 1 || !pDeviceData);  
+    if (bUseThread && !m_pGraphThread->m_hThread) {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::OpenMedia - graph thread init error (0x%08X) - proceeding without worker thread"), m_pGraphThread->hr_coinit);
+        }
+        bUseThread = false;
+        m_pGraphThread = nullptr;
+        ASSERT(false);
+    }
+
     bool wasMaximized = IsZoomed();
     // create d3dfs window if launching in fullscreen and d3dfs is enabled
     if (s.IsD3DFullscreen() && m_fStartInD3DFullscreen) {
@@ -19172,17 +19331,33 @@ void CMainFrame::OpenMedia(CAutoPtr<OpenMediaData> pOMD)
 
     // initiate graph creation, OpenMediaPrivate() will call OnFilePostOpenmedia()
     if (bUseThread) {
-        VERIFY(m_evOpenPrivateFinished.Reset());
-        VERIFY(m_pGraphThread->PostThreadMessage(CGraphThread::TM_OPEN, (WPARAM)0, (LPARAM)pOMD.Detach()));
-        m_bOpenedThroughThread = true;
-    } else {
-        OpenMediaPrivate(pOMD);
+        OpenMediaData* pOMDCopy = pOMD.Detach();
+        if (m_evOpenPrivateFinished.Reset() && m_pGraphThread->PostThreadMessage(CGraphThread::TM_OPEN, (WPARAM)0, (LPARAM)pOMDCopy)) {
+            m_bOpenedThroughThread = true;
+        } else {
+            int lasterror = GetLastError();
+            if (USE_LOGGER(s)) {
+                PLAYER_LOG(_T("CMainFrame::OpenMedia - failed to use graph working thread (error %d)"), lasterror);
+            }
+            bUseThread = false;
+            m_pGraphThread = nullptr;
+            pOMD.Attach(pOMDCopy);
+            FLUSH_LOGGER();
+            ASSERT(false);
+        }
+    }
+
+    if (!bUseThread) {
         m_bOpenedThroughThread = false;
+        OpenMediaPrivate(pOMD);
     }
 }
 
 bool CMainFrame::ResetDevice()
 {
+    if (USE_LOGGER(AfxGetAppSettings())) {
+        PLAYER_LOG(_T("CMainFrame::ResetDevice"));
+    }
     if (m_pCAP2_preview) {
         m_pCAP2_preview->ResetDevice();
     }
@@ -19194,6 +19369,9 @@ bool CMainFrame::ResetDevice()
 
 bool CMainFrame::DisplayChange()
 {
+    if (USE_LOGGER(AfxGetAppSettings())) {
+        PLAYER_LOG(_T("CMainFrame::DisplayChange"));
+    }
     if (m_pCAP2_preview) {
         m_pCAP2_preview->DisplayChange();
     }
@@ -19215,7 +19393,10 @@ bool CMainFrame::CloseMediaBeforeOpen()
                 return true;
             }
         }
-        return (m_eMediaLoadState == MLS::CLOSED);
+        if (m_eMediaLoadState != MLS::CLOSED) {
+            PLAYER_LOG(_T("CMainFrame::CloseMediaBeforeOpen - unexpected loadstate %d"), m_eMediaLoadState);
+            return false;
+        }
     }
     return true;
 }
@@ -19223,6 +19404,10 @@ bool CMainFrame::CloseMediaBeforeOpen()
 void CMainFrame::ForceCloseProcess()
 {
     MessageBeep(MB_ICONEXCLAMATION);
+    if (USE_LOGGER(AfxGetAppSettings())) {
+        PLAYER_LOG(_T("CMainFrame::ForceCloseProcess"));
+        FLUSH_LOGGER();
+    }
     if (CrashReporter::IsEnabled()) {
         CrashReporter::Disable();
     }
@@ -19233,6 +19418,8 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
 {
     TRACE(_T("CMainFrame::CloseMedia\n"));
 
+    auto& s = AfxGetAppSettings();
+
     m_dwLastPause = 0;
 
     if (m_bUseSeekPreview && m_wndPreView.IsWindowVisible()) {
@@ -19242,10 +19429,16 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
     m_bDVDStillOn = false;
 
     if (m_eMediaLoadState == MLS::CLOSED) {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::CloseMedia (thread %lu) - ignoring because already closed"), GetCurrentThreadId());
+        }
         TRACE(_T("Ignoring duplicate close action.\n"));
         return;
     }
     if (m_eMediaLoadState == MLS::CLOSING) {
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::CloseMedia (thread %lu) - already closing - waiting"), GetCurrentThreadId());
+        }
         TRACE(_T("Duplicate close action.\n"));
         for (int i = 0; i < 10; i++) {
             Sleep(250);
@@ -19253,11 +19446,17 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
                 break;
             }
         }
+        if (USE_LOGGER(s) && m_eMediaLoadState != MLS::CLOSED) {
+            PLAYER_LOG(_T("CMainFrame::CloseMedia (thread %lu) - unexpected loadstate"), GetCurrentThreadId());
+        }
         ASSERT(m_eMediaLoadState == MLS::CLOSED);
         return;
     }
 
-    m_iGraphID++;
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::CloseMedia (thread %lu) - starting close"), GetCurrentThreadId());
+    }
+
     if (m_pME) {
         m_pME->SetNotifyFlags(AM_MEDIAEVENT_NONOTIFY);
         m_pME->SetNotifyWindow(NULL, 0, 0);
@@ -19272,7 +19471,6 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
         ASSERT(!m_bSettingUpMenus);
     }
 
-    auto& s = AfxGetAppSettings();
     bool savehistory = false;
     if (GetLoadState() == MLS::LOADED) {
         if (GetMediaState() == State_Running) {
@@ -19286,7 +19484,7 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
 
         // save playback position
         if (s.fKeepHistory && !bPendingFileDelete) {
-            if (m_bRememberFilePos && !m_fEndOfStream && m_dwReloadPos == 0 && m_pMS) {
+            if (m_bRememberFilePos && !m_fEndOfStream && m_rtReloadPos == 0 && m_pMS) {
                 REFERENCE_TIME rtNow = 0;
                 m_pMS->GetCurrentPosition(&rtNow);
                 if (rtNow > 0) {
@@ -19348,6 +19546,9 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
     bool bGraphTerminated = false;
     if (GetLoadState() == MLS::LOADING) {
         TRACE(_T("Media is still loading. Aborting graph.\n"));
+        if (USE_LOGGER(s)) {
+            PLAYER_LOG(_T("CMainFrame::CloseMedia - Need to abort graph creation"));
+        }
 
         // tell OpenMediaPrivate() that we want to abort
         m_fOpeningAborted = true;
@@ -19423,7 +19624,7 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
                     if (tckill > cur) {
                         waitdur = tckill - cur;
                     } else {
-                        if (extendedwait || m_fFullScreen) {
+                        if (extendedwait || m_fFullScreen || s.hMasterWnd) {
                             processmsg = false;
                         } else {
                             CString msg;
@@ -19431,6 +19632,9 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
                                 msg = L"Timeout while aborting filter graph creation.\n\nIf files load slowly with MadVR, you should change dithering in Madvr settings (Error Diffusion is broken on AMD GPU).\n\nClick YES to terminate player process. Click NO to wait longer (up to 15 seconds).";
                             } else {
                                 msg = L"Timeout while aborting filter graph creation.\n\nClick YES to terminate player process. Click NO to wait longer (up to 15 seconds).";
+                            }
+                            if (USE_LOGGER(s)) {
+                                PLAYER_LOG(_T("CMainFrame::CloseMedia - Timeout when aborting filter graph creation"));
                             }
                             if (IDYES == AfxMessageBox(msg, MB_ICONEXCLAMATION | MB_YESNO, 0)) {
                                 processmsg = false;
@@ -19499,7 +19703,7 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
     m_bSettingUpMenus = false;
 
     // initiate graph destruction
-    if (m_pGraphThread && m_bOpenedThroughThread && !bGraphTerminated) {
+    if (m_bOpenedThroughThread && m_pGraphThread && m_pGraphThread->m_hThread && !bGraphTerminated) {
         // either opening or closing has to be blocked to prevent reentering them, closing is the better choice
         VERIFY(m_evClosePrivateFinished.Reset());
         VERIFY(m_pGraphThread->PostThreadMessage(CGraphThread::TM_CLOSE, (WPARAM)0, (LPARAM)0));
@@ -19553,7 +19757,7 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
                 if (tckill > cur) {
                     waitdur = tckill - cur;
                 } else {
-                    if (extendedwait || m_fFullScreen) {
+                    if (extendedwait || m_fFullScreen || s.hMasterWnd) {
                         processmsg = false;
                     } else {
                         CString msg;
@@ -19570,6 +19774,9 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
                             } else {
                                 msg = L"Timeout when closing filter graph.\n\nClick YES to terminate player process. Click NO to wait longer (up to 15 seconds).";
                             }
+                        }
+                        if (USE_LOGGER(s)) {
+                            PLAYER_LOG(_T("CMainFrame::CloseMedia - Timeout when closing filter graph"));
                         }
                         if (IDYES == AfxMessageBox(msg, MB_ICONEXCLAMATION | MB_YESNO, 0)) {
                             processmsg = false;
@@ -19598,6 +19805,11 @@ void CMainFrame::CloseMedia(bool bNextIsQueued/* = false*/, bool bPendingFileDel
     }
     s.MRU.current_rfe_hash.Empty();
 
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::CloseMedia - completed"));
+    }
+    FLUSH_LOGGER();
+
     TRACE(_T("Close media completed\n"));
 }
 
@@ -19613,7 +19825,7 @@ void CMainFrame::StartTunerScan(CAutoPtr<TunerScanData> pTSD)
     OpenSetupWindowTitle();
     SendNowPlayingToSkype();
 
-    if (m_pGraphThread) {
+    if (m_pGraphThread && m_pGraphThread->m_hThread) {
         m_pGraphThread->PostThreadMessage(CGraphThread::TM_TUNER_SCAN, (WPARAM)0, (LPARAM)pTSD.Detach());
     } else {
         DoTunerScan(pTSD);
@@ -19810,9 +20022,15 @@ LRESULT CMainFrame::OnCurrentChannelInfoUpdated(WPARAM wParam, LPARAM lParam)
     return 0;
 }
 
-// ==== Added by CASIMIR666
 void CMainFrame::SetLoadState(MLS eState)
 {
+    if (eState == MLS::LOADING && m_eMediaLoadState != MLS::CLOSED || eState == MLS::FAILING && m_eMediaLoadState != MLS::LOADING) {
+        ASSERT(false);
+        if (USE_LOGGER(AfxGetAppSettings())) {
+            PLAYER_LOG(_T("CMainFrame::SetLoadState - unexpected state change: %d -> %d"), m_eMediaLoadState, eState);
+        }
+    }
+
     m_eMediaLoadState = eState;
     SendAPICommand(CMD_STATE, L"%d", static_cast<int>(eState));
     if (eState == MLS::LOADED) {
@@ -21314,6 +21532,10 @@ UINT CMainFrame::OnPowerBroadcast(UINT nPowerEvent, LPARAM nEventData)
 {
     static BOOL bWasPausedBeforeSuspention;
 
+    if (USE_LOGGER(AfxGetAppSettings())) {
+        PLAYER_LOG(_T("CMainFrame::OnPowerBroadcast"));
+    }
+
     switch (nPowerEvent) {
         case PBT_APMSUSPEND:            // System is suspending operation.
             TRACE(_T("OnPowerBroadcast - suspending\n"));   // For user tracking
@@ -21344,7 +21566,12 @@ UINT CMainFrame::OnPowerBroadcast(UINT nPowerEvent, LPARAM nEventData)
 
 void CMainFrame::OnSessionChange(UINT nSessionState, UINT nId)
 {
-    if (AfxGetAppSettings().bLockNoPause) {
+    const auto& s = AfxGetAppSettings();
+    if (USE_LOGGER(s)) {
+        PLAYER_LOG(_T("CMainFrame::OnSessionChange"));
+    }
+
+    if (s.bLockNoPause) {
         return;
     }
 
@@ -21457,6 +21684,11 @@ void CMainFrame::UpdateControlState(UpdateControlTarget target)
             m_wndToolBar.m_volctrl.SetPageSize(s.nVolumeStep);
             break;
         case UPDATE_LOGO:
+            if (!m_wndView.IsCustomImgLoaded()) {
+                ClearArtFromViews();
+            }
+            break;
+        case UPDATE_MEDIA_ART:
             if (GetLoadState() == MLS::LOADED && m_fAudioOnly && s.bEnableCoverArt) {
                 CString filename = m_wndPlaylistBar.GetCurFileName();
                 CString filename_no_ext;
@@ -21489,7 +21721,7 @@ void CMainFrame::UpdateControlState(UpdateControlTarget target)
                         LoadArtToViews(img);
                         m_currentCoverPath = filedir;
                         m_currentCoverAuthor = author;
-                    } else if (!m_wndView.IsCustomImgLoaded()) {
+                    } else if (PathUtils::IsURL(filename)) {
                         ClearArtFromViews();
                     }
                 }
@@ -21819,16 +22051,20 @@ void CMainFrame::UpdateDXVAStatus()
 {
     CString DXVAInfo;
     // We only support getting info from LAV Video Decoder is that is what will be used 99% of the time
-    if (CComQIPtr<ILAVVideoStatus> pLAVVideoStatus = FindFilter(GUID_LAVVideo, m_pGB)) {
-        const LPCWSTR decoderName = pLAVVideoStatus->GetActiveDecoderName();
-        if (decoderName == nullptr || wcscmp(decoderName, L"avcodec") == 0 || wcscmp(decoderName, L"wmv9 mft") == 0 || wcscmp(decoderName, L"msdk mvc") == 0) {
-            DXVAInfo = _T("H/W Decoder  : None");
-        } else {
-            m_bUsingDXVA = true;
-            m_HWAccelType = CFGFilterLAVVideo::GetUserFriendlyDecoderName(decoderName);
-            DXVAInfo.Format(_T("H/W Decoder  : %s"), m_HWAccelType);
+    IBaseFilter* pBF = FindFilter(GUID_LAVVideo, m_pGB);
+    if (pBF) {
+        if (CComQIPtr<ILAVVideoStatus> pLAVVideoStatus = pBF) {
+            const LPCWSTR decoderName = pLAVVideoStatus->GetActiveDecoderName();
+            if (decoderName == nullptr || wcscmp(decoderName, L"avcodec") == 0 || wcscmp(decoderName, L"wmv9 mft") == 0 || wcscmp(decoderName, L"msdk mvc") == 0) {
+                DXVAInfo = _T("H/W Decoder  : None");
+            } else {
+                m_bUsingDXVA = true;
+                m_HWAccelType = CFGFilterLAVVideo::GetUserFriendlyDecoderName(decoderName);
+                DXVAInfo.Format(_T("H/W Decoder  : %s"), m_HWAccelType);
+            }
         }
-    } else {
+    }
+    if (DXVAInfo.IsEmpty()) {
         DXVAInfo = _T("H/W Decoder  : None / Unknown");
     }
     GetRenderersData()->m_strDXVAInfo = DXVAInfo;

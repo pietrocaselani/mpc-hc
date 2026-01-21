@@ -610,11 +610,11 @@ msgid "Playback::Shaders"
 msgstr "Reprodución::Sombreadores"
 
 msgctxt "IDD_PPAGETOOLBAR"
-msgid "Player::ToolBar"
+msgid "Player::Toolbar"
 msgstr ""
 
 msgctxt "IDD_PPAGETOOLBARLAYOUT"
-msgid "Player::ToolBar Layout"
+msgid "Player::Toolbar Layout"
 msgstr ""
 
 msgctxt "IDS_PPAGE_TOOLBAR_AVAIL_BUTTONS"
@@ -1486,7 +1486,7 @@ msgid "App Command"
 msgstr "Comando do App"
 
 msgctxt "IDS_AG_BUILTIN_TOOLBAR"
-msgid "Built-in ToolBar"
+msgid "Built-in Toolbar"
 msgstr ""
 
 msgctxt "IDS_AG_MEDIAFILES"
@@ -4103,9 +4103,13 @@ msgid "Ready..."
 msgstr "Listo…"
 
 msgctxt "IDS_CMD_PNS"
+msgid "/pns \"name\"\tSpecify PnS Frame Adjust Preset to use (for example: /pns \"%s\")"
+msgstr ""
+
+msgctxt "IDS_CMD_PNS_VALUES"
 msgid ""
-"/pns \"name or values\"\tSpecify Video Frame preset name to use or direct "
-"position and zoom values in format \"px,py,zx,zy\""
+"/pns \"px,py,zx,zy\"\tSpecify direct position and zoom values in the format "
+"\"px,py,zx,zy\""
 msgstr ""
 
 msgctxt "IDS_CMD_ICONASSOC"
@@ -4371,7 +4375,7 @@ msgid "/standby\t\tPut the operating system in standby mode after playback"
 msgstr "/standby\t\tPon o sistema operativo en modo suspensión tras a reprodución"
 
 msgctxt "IDS_CMD_HIBERNATE"
-msgid "/hibernate\t\tHibernate operating system after playback"
+msgid "/hibernate\tHibernate operating system after playback"
 msgstr ""
 
 msgctxt "IDS_CMD_LOGOFF"
@@ -4564,6 +4568,18 @@ msgstr ""
 msgctxt "IDS_CMD_SHADERPRESET"
 msgid "/shaderpreset \"Pr\"\tStart using \"Pr\" shader preset"
 msgstr "/shaderpreset \"Pr\"\tIniciase usando o preaxuste \"Pr\" do sombreador"
+
+msgctxt "IDS_TOOLBAR_ALIGNMENT_LEFT"
+msgid "Left"
+msgstr ""
+
+msgctxt "IDS_TOOLBAR_ALIGNMENT_CENTER"
+msgid "Center"
+msgstr ""
+
+msgctxt "IDS_TOOLBAR_ALIGNMENT_RIGHT"
+msgid "Right"
+msgstr ""
 
 msgctxt "IDS_MESSAGEBOX_CANCEL"
 msgid "Cancel"
@@ -4914,6 +4930,10 @@ msgstr ""
 
 msgctxt "IDS_SUBTITLES"
 msgid "Subtitle Track"
+msgstr ""
+
+msgctxt "IDS_FAVORITES_UNSAVED_CHANGES"
+msgid "Do you want to save changes to your favorites?"
 msgstr ""
 
 msgctxt "IDS_AG_EXIT_FULLSCREEN"

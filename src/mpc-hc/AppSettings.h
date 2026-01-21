@@ -668,6 +668,7 @@ public:
 
     TOOLBAR_TYPE nToolbarType;
     CStringW strToolbarName;
+    int nToolbarAlignment;
 
     // Logo
     int             nLogoId;
@@ -938,7 +939,7 @@ public:
     bool            bEnableCoverArt;
     int             nCoverArtSizeLimit;
 
-    bool            bEnableLogging;
+    int             DebugLogMask;
 
     bool            IsD3DFullscreen() const;
     CString         SelectedAudioRenderer() const;
